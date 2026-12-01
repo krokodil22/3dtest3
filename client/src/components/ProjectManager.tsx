@@ -1,6 +1,6 @@
 import type { ChangeEvent, KeyboardEvent } from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useEditorStore, type SceneElement } from '@/lib/store';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getSubtractionOperands, useEditorStore, type SceneElement } from '@/lib/store';
 import {
   buildProjectExport,
   createStoredProject,
@@ -10,8 +10,10 @@ import {
   removeStoredProject,
   updateStoredProject,
   updateStoredProjectName,
+  validateProjectElements,
   type StoredProject,
 } from '@/lib/project-storage';
+import { validateObj } from '@/lib/scene-geometry';
 import { useToast } from '@/hooks/use-toast';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -167,79 +169,113 @@ const exportSceneToObjWithVertexColors = (scene: THREE.Object3D) => {
   return output;
 };
 
+const ACTIVE_PROJECT_KEY = 'three-active-project';
+
+function rememberActiveProject(id: string | null) {
+  try {
+    if (id) window.sessionStorage.setItem(ACTIVE_PROJECT_KEY, id);
+    else window.sessionStorage.removeItem(ACTIVE_PROJECT_KEY);
+  } catch {
+    // Projects can still be saved when session storage is unavailable.
+  }
+}
+
+function getRememberedProject() {
+  try {
+    return window.sessionStorage.getItem(ACTIVE_PROJECT_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function ProjectManager() {
   const [isOpen, setIsOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projects, setProjects] = useState<StoredProject[]>([]);
   const [projectName, setProjectName] = useState('');
-  const [autoSaveEnabled, setAutoSaveEnabled] = useState(false);
   const [now, setNow] = useState(() => new Date());
   
   const elements = useEditorStore(state => state.elements);
-  const loadScene = useEditorStore(state => state.loadScene);
-  const resetScene = useEditorStore(state => state.resetScene);
-  const addObjElement = useEditorStore(state => state.addObjElement);
   const importInputRef = useRef<HTMLInputElement | null>(null);
-  const elementsRef = useRef(elements);
-  const activeProjectIdRef = useRef(activeProjectId);
+  const activeProjectIdRef = useRef<string | null>(null);
+  const savedElements = useRef<Record<string, SceneElement> | null>(null);
   const { toast } = useToast();
 
-  useEffect(() => {
-    const project = createStoredProject('Новый проект', {});
+  const showStorageError = useCallback(() => {
+    toast({
+      title: 'Проект не сохранён',
+      description: 'Хранилище браузера недоступно или переполнено. Можно сохранить сцену через экспорт JSON.',
+      variant: 'destructive',
+    });
+  }, [toast]);
+
+  const openProject = useCallback((project: StoredProject) => {
+    validateProjectElements(project.elements);
+    useEditorStore.getState().loadScene(project.elements);
+    savedElements.current = useEditorStore.getState().elements;
+    activeProjectIdRef.current = project.id;
     setActiveProjectId(project.id);
-    setProjects(getStoredProjects());
-    resetScene();
-    setAutoSaveEnabled(false);
-  }, [resetScene]);
-
-  const activeProject = useMemo(
-    () => projects.find((project) => project.id === activeProjectId) ?? null,
-    [projects, activeProjectId]
-  );
-
-  useEffect(() => {
-    elementsRef.current = elements;
-  }, [elements]);
-
-  useEffect(() => {
-    activeProjectIdRef.current = activeProjectId;
-  }, [activeProjectId]);
-
-  useEffect(() => {
-    setProjectName(activeProject?.name ?? '');
-  }, [activeProject?.name]);
-
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      setNow(new Date());
-    }, 60000);
-    return () => window.clearInterval(interval);
+    setProjectName(project.name);
+    rememberActiveProject(project.id);
   }, []);
 
   useEffect(() => {
-    if (!activeProjectId || !autoSaveEnabled) return;
-    const interval = window.setInterval(() => {
-      const id = activeProjectIdRef.current;
-      if (!id) return;
-      const updated = updateStoredProject(id, elementsRef.current);
-      if (updated) {
-        setProjects(getStoredProjects());
-      }
-    }, 20000);
+    try {
+      let stored = getStoredProjects();
+      if (!stored.length) stored = [createStoredProject('Новый проект', {})];
+      setProjects(stored);
+      openProject(stored.find(({ id }) => id === getRememberedProject()) ?? stored[0]);
+    } catch (error) {
+      toast({
+        title: 'Не удалось открыть проект',
+        description: error instanceof Error ? error.message : 'Ошибка хранилища браузера.',
+        variant: 'destructive',
+      });
+    }
+  }, [openProject, toast]);
 
-    return () => window.clearInterval(interval);
-  }, [activeProjectId, autoSaveEnabled]);
+  const activeProject = projects.find((project) => project.id === activeProjectId) ?? null;
+
+  const saveCurrentScene = useCallback(() => {
+    const id = activeProjectIdRef.current;
+    const current = useEditorStore.getState().elements;
+    if (current === savedElements.current) return true;
+    if (!id && !Object.keys(current).length) return true;
+    if (!id) return false;
+
+    try {
+      const saved = updateStoredProject(id, current);
+      if (!saved) {
+        toast({ title: 'Проект не найден', description: 'Сцену можно сохранить через экспорт JSON.', variant: 'destructive' });
+        return false;
+      }
+      savedElements.current = current;
+      setProjects(getStoredProjects());
+      return true;
+    } catch {
+      showStorageError();
+      return false;
+    }
+  }, [showStorageError, toast]);
 
   useEffect(() => {
-    if (!activeProjectId || autoSaveEnabled) return;
-    if (Object.keys(elements).length === 0) return;
-    setAutoSaveEnabled(true);
-    const updated = updateStoredProject(activeProjectId, elements);
-    if (updated) {
-      setProjects(getStoredProjects());
-    }
-  }, [activeProjectId, autoSaveEnabled, elements]);
+    const clock = window.setInterval(() => setNow(new Date()), 60000);
+    const autosave = window.setInterval(() => {
+      if (activeProjectIdRef.current) saveCurrentScene();
+    }, 20000);
+    const flushBeforeLeaving = (event: BeforeUnloadEvent) => {
+      if (saveCurrentScene()) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', flushBeforeLeaving);
+    return () => {
+      window.clearInterval(clock);
+      window.clearInterval(autosave);
+      window.removeEventListener('beforeunload', flushBeforeLeaving);
+    };
+  }, [saveCurrentScene]);
 
   const buildExportScene = () => {
     const scene = new THREE.Scene();
@@ -333,7 +369,7 @@ export function ProjectManager() {
           break;
         }
         case 'subtraction': {
-          const operands = childrenByParent.get(element.id) ?? [];
+          const operands = getSubtractionOperands(elements, element);
           const [baseOperand, ...subtractOperands] = operands;
           if (!baseOperand || subtractOperands.length === 0) {
             object = new THREE.Group();
@@ -393,73 +429,88 @@ export function ProjectManager() {
     return scene;
   };
 
-  const handleCreate = async () => {
+  const handleCreate = () => {
     if (!newProjectName.trim()) return;
+    const hasActiveProject = Boolean(activeProjectIdRef.current);
+    if (hasActiveProject && !saveCurrentScene()) return;
     try {
-      const project = createStoredProject(newProjectName, {});
-      setActiveProjectId(project.id);
+      const project = createStoredProject(newProjectName, hasActiveProject ? {} : elements);
+      openProject(project);
       setProjects(getStoredProjects());
-      resetScene();
-      setAutoSaveEnabled(false);
       setNewProjectName('');
       setIsOpen(false);
-      toast({ title: 'Проект создан', description: 'Сохранен в кэше браузера.' });
-    } catch (e) {
-      console.error(e);
-      toast({ title: 'Ошибка', description: 'Не удалось создать проект.', variant: 'destructive' });
+      toast({ title: 'Проект создан', description: 'Сохранён в кэше браузера.' });
+    } catch {
+      showStorageError();
     }
   };
 
-  const handleSave = async () => {
-    if (activeProjectId) {
-      const updated = updateStoredProject(activeProjectId, elements);
-      if (updated) {
-        setProjects(getStoredProjects());
-        toast({ title: 'Сохранено', description: 'Проект обновлен в кэше браузера.' });
-      } else {
-        toast({ title: 'Ошибка', description: 'Проект не найден.', variant: 'destructive' });
-      }
-    } else {
-      setIsOpen(true); // Open dialog to create/select
+  const handleSave = () => {
+    if (!activeProjectIdRef.current) {
+      setIsOpen(true);
+      return;
+    }
+    if (saveCurrentScene()) {
+      toast({ title: 'Сохранено', description: 'Проект сохранён в кэше браузера.' });
     }
   };
 
   const handleDeleteProject = (project: StoredProject) => {
-    const shouldDelete = window.confirm(`Удалить проект "${project.name}"?`);
-    if (!shouldDelete) return;
-    const removed = removeStoredProject(project.id);
-    if (!removed) {
-      toast({ title: 'Ошибка', description: 'Проект не найден.', variant: 'destructive' });
-      return;
+    if (!window.confirm(`Удалить проект "${project.name}"?`)) return;
+    try {
+      if (!removeStoredProject(project.id)) {
+        toast({ title: 'Ошибка', description: 'Проект не найден.', variant: 'destructive' });
+        return;
+      }
+      setProjects(getStoredProjects());
+      if (activeProjectIdRef.current === project.id) {
+        activeProjectIdRef.current = null;
+        setActiveProjectId(null);
+        rememberActiveProject(null);
+        useEditorStore.getState().resetScene();
+        savedElements.current = useEditorStore.getState().elements;
+      }
+      toast({ title: 'Проект удалён', description: 'Проект удалён из кэша браузера.' });
+    } catch {
+      showStorageError();
     }
-    const nextProjects = getStoredProjects();
-    setProjects(nextProjects);
-    if (activeProjectId === project.id) {
-      setActiveProjectId(null);
-      resetScene();
-      setAutoSaveEnabled(false);
-    }
-    toast({ title: 'Проект удален', description: 'Проект удален из кэша браузера.' });
   };
 
   const handleLoad = (project: StoredProject) => {
-    if (activeProjectId && activeProjectId !== project.id) {
-      const updated = updateStoredProject(activeProjectId, elements);
-      if (updated) {
-        setProjects(getStoredProjects());
-      }
+    if (activeProjectIdRef.current === project.id) {
+      setIsOpen(false);
+      return;
     }
-    setActiveProjectId(project.id);
-    loadScene(project.elements);
-    setAutoSaveEnabled(Object.keys(project.elements).length > 0);
-    setIsOpen(false);
+    if (!saveCurrentScene()) {
+      if (!activeProjectIdRef.current) {
+        toast({ title: 'Сохраните текущую сцену', description: 'Создайте проект для текущей сцены перед переключением.', variant: 'destructive' });
+      }
+      return;
+    }
+    try {
+      openProject(project);
+      setIsOpen(false);
+    } catch (error) {
+      toast({
+        title: 'Не удалось открыть проект',
+        description: error instanceof Error ? error.message : 'Данные проекта повреждены.',
+        variant: 'destructive',
+      });
+    }
   };
 
   const handleProjectNameCommit = () => {
-    if (!activeProjectId) return;
-    const updated = updateStoredProjectName(activeProjectId, projectName);
-    if (updated) {
+    if (!activeProjectId || projectName === activeProject?.name) return;
+    try {
+      const updated = updateStoredProjectName(activeProjectId, projectName);
+      if (!updated) {
+        toast({ title: 'Проект не найден', variant: 'destructive' });
+        return;
+      }
+      setProjectName(updated.name);
       setProjects(getStoredProjects());
+    } catch {
+      showStorageError();
     }
   };
 
@@ -488,41 +539,36 @@ export function ProjectManager() {
     const file = event.target.files?.[0];
     if (!file) return;
     const filename = file.name.toLowerCase();
+    const projectId = activeProjectIdRef.current;
     const reader = new FileReader();
+    const showImportError = (description: string) => toast({
+      title: 'Ошибка импорта',
+      description,
+      variant: 'destructive',
+    });
+    reader.onerror = () => showImportError('Не удалось прочитать файл.');
     reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      if (!text) return;
-      if (filename.endsWith('.obj')) {
-        const name = file.name.replace(/\.obj$/i, '') || 'Импорт OBJ';
-        addObjElement(name, text);
-        return;
-      }
-      if (filename.endsWith('.json')) {
-        try {
+      try {
+        if (projectId !== activeProjectIdRef.current) throw new Error('Текущий проект изменился во время чтения файла.');
+        const text = typeof reader.result === 'string' ? reader.result.trim() : '';
+        if (!text) throw new Error('Файл пуст.');
+        const state = useEditorStore.getState();
+        if (filename.endsWith('.obj')) {
+          validateObj(text);
+          state.addObjElement(file.name.replace(/\.obj$/i, '') || 'Импорт OBJ', text);
+        } else if (filename.endsWith('.json')) {
           const parsed = parseProjectExport(text);
-          const mergedElements = mergeProjectElements(elementsRef.current, parsed.elements);
-          loadScene(mergedElements);
-          if (activeProjectIdRef.current) {
-            updateStoredProject(activeProjectIdRef.current, mergedElements);
-          }
-          setProjects(getStoredProjects());
-          setAutoSaveEnabled(Object.keys(mergedElements).length > 0);
+          state.importScene(mergeProjectElements(state.elements, parsed.elements));
           toast({
             title: 'Проект объединен',
             description: 'Объекты из JSON добавлены в текущий проект.',
           });
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : 'Не удалось импортировать проект';
-          toast({ title: 'Ошибка', description: message, variant: 'destructive' });
+        } else {
+          throw new Error('Поддерживаются только файлы JSON или OBJ.');
         }
-        return;
+      } catch (error) {
+        showImportError(error instanceof Error ? error.message : 'Не удалось импортировать файл.');
       }
-      toast({
-        title: 'Ошибка',
-        description: 'Поддерживаются только файлы JSON или OBJ.',
-        variant: 'destructive',
-      });
     };
     reader.readAsText(file);
     event.target.value = '';

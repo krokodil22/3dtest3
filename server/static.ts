@@ -10,10 +10,10 @@ export function serveStatic(app: Express) {
     );
   }
 
-  app.use(express.static(distPath));
-
-  // fall through to index.html if the file doesn't exist
-  app.use("/{*path}", (_req, res) => {
+  app.get("/", (_req, res) => res.redirect("/3d/"));
+  app.use("/3d", express.static(distPath));
+  app.get("/3d/{*path}", (req, res, next) => {
+    if (path.extname(req.path)) return next();
     res.sendFile(path.resolve(distPath, "index.html"));
   });
 }

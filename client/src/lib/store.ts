@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import * as THREE from 'three';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { createPrimitiveGeometry, disposeObj } from './scene-geometry';
 
 export type ElementType =
   | 'box'
@@ -89,6 +91,7 @@ interface EditorState {
   copySelection: () => void;
   pasteClipboard: () => void;
   duplicateSelection: () => void;
+  importScene: (elements: Record<string, SceneElement>) => void;
   loadScene: (elements: Record<string, SceneElement>) => void;
   resetScene: () => void;
   undo: () => void;
@@ -131,19 +134,14 @@ const cloneElements = (elements: Record<string, SceneElement>) =>
     ])
   );
 
-const getNextOrder = (elements: Record<string, SceneElement>) => {
-  const orders = Object.values(elements).map((element) => element.order ?? -1);
-  return (orders.length ? Math.max(...orders) : -1) + 1;
-};
+const getNextOrder = (elements: Record<string, SceneElement>) =>
+  Object.values(elements).reduce((max, element) => Math.max(max, element.order ?? -1), -1) + 1;
 
 const sortElementsByOrder = (elements: Record<string, SceneElement>) =>
   Object.values(elements).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
 const ensureElementOrder = (elements: Record<string, SceneElement>) => {
-  const orders = Object.values(elements)
-    .map((element) => element.order)
-    .filter((order): order is number => typeof order === 'number');
-  let nextOrder = (orders.length ? Math.max(...orders) : -1) + 1;
+  let nextOrder = getNextOrder(elements);
 
   return Object.fromEntries(
     Object.entries(elements).map(([id, element]) => {
@@ -177,6 +175,19 @@ const collectDescendantIds = (elements: Record<string, SceneElement>, rootIds: s
 };
 
 const getWorldTransform = (elements: Record<string, SceneElement>, element: SceneElement) => {
+  if (element.parentId) {
+    const matrix = worldMatrix(elements, element);
+    if (matrix.determinant() !== 0) {
+      const position = new THREE.Vector3();
+      const quaternion = new THREE.Quaternion();
+      const scale = new THREE.Vector3();
+      matrix.decompose(position, quaternion, scale);
+      const { x, y, z } = new THREE.Euler().setFromQuaternion(quaternion.normalize());
+      return { position: position.toArray(), rotation: [x, y, z] as SceneElement['rotation'], scale: scale.toArray() };
+    }
+  }
+
+  // A zero scale makes matrix decomposition undefined.
   const position = new THREE.Vector3(...element.position);
   const rotation = new THREE.Euler(...element.rotation);
   const scale = new THREE.Vector3(...element.scale);
@@ -206,116 +217,86 @@ const getWorldTransform = (elements: Record<string, SceneElement>, element: Scen
   };
 };
 
-const getElementHalfSize = (element: SceneElement): [number, number, number] => {
-  switch (element.type) {
-    case 'box':
-      return [0.5, 0.5, 0.5];
-    case 'sphere':
-      return [1, 1, 1];
-    case 'cylinder':
-      return [1, 1, 1];
-    case 'torus': {
-      const tube = Math.max(0.05, Math.min(element.torusThickness ?? 0.3, 0.95));
-      const radius = 1;
-      return [radius + tube, tube, radius + tube];
-    }
-    case 'cone':
-    case 'pyramid':
-      return [1, 0.7, 1];
-    case 'heart':
-    case 'star':
-      return [1, 1, 0.2];
-    case 'mesh':
-      return [0.5, 0.5, 0.5];
-    default:
-      return [0, 0, 0];
+// Legacy projects may have only parent links for subtraction operands.
+export const getSubtractionOperands = (elements: Record<string, SceneElement>, subtraction: SceneElement) => {
+  const ordered = subtraction.children ?? sortElementsByOrder(elements).map(({ id }) => id);
+  return Array.from(new Set(ordered))
+    .map((id) => elements[id])
+    .filter((element) => element?.parentId === subtraction.id);
+};
+
+const detachChildren = (elements: Record<string, SceneElement>, ids: string[]) => {
+  const parents = new Set(ids.map((id) => elements[id]?.parentId));
+  parents.forEach((id) => {
+    if (!id || !elements[id]?.children) return;
+    const parent = elements[id];
+    elements[id] = { ...parent, children: parent.children?.filter((childId) => !ids.includes(childId)) };
+  });
+};
+
+const worldMatrix = (elements: Record<string, SceneElement>, element: SceneElement) => {
+  const matrix = new THREE.Matrix4();
+  const local = new THREE.Matrix4();
+  const rotation = new THREE.Quaternion();
+  let current: SceneElement | undefined = element;
+  while (current) {
+    local.compose(
+      new THREE.Vector3(...current.position),
+      rotation.setFromEuler(new THREE.Euler(...current.rotation)),
+      new THREE.Vector3(...current.scale)
+    );
+    matrix.premultiply(local);
+    current = current.parentId ? elements[current.parentId] : undefined;
   }
+  return matrix;
 };
 
 const getSelectionCenter = (
   elements: Record<string, SceneElement>,
   ids: string[],
   includeDescendants: boolean
-) => {
-  const idsForBounds = includeDescendants ? collectDescendantIds(elements, ids) : ids;
-  let min: [number, number, number] = [Infinity, Infinity, Infinity];
-  let max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-
-  idsForBounds.forEach((id) => {
-    const element = elements[id];
-    if (!element || element.type === 'group' || element.type === 'subtraction') return;
-    const { position, scale } = getWorldTransform(elements, element);
-    const [halfX, halfY, halfZ] = getElementHalfSize(element);
-    const scaledHalf: [number, number, number] = [
-      halfX * scale[0],
-      halfY * scale[1],
-      halfZ * scale[2],
-    ];
-    min = [
-      Math.min(min[0], position[0] - scaledHalf[0]),
-      Math.min(min[1], position[1] - scaledHalf[1]),
-      Math.min(min[2], position[2] - scaledHalf[2]),
-    ];
-    max = [
-      Math.max(max[0], position[0] + scaledHalf[0]),
-      Math.max(max[1], position[1] + scaledHalf[1]),
-      Math.max(max[2], position[2] + scaledHalf[2]),
-    ];
-  });
-
-  if (!Number.isFinite(min[0])) {
-    return [0, 0, 0] as [number, number, number];
-  }
-
-  return [
-    (min[0] + max[0]) / 2,
-    (min[1] + max[1]) / 2,
-    (min[2] + max[2]) / 2,
-  ] as [number, number, number];
-};
+): SceneElement['position'] => getSelectionBounds(elements, ids, includeDescendants)?.center ?? [0, 0, 0];
 
 export const getSelectionBounds = (
   elements: Record<string, SceneElement>,
   ids: string[],
   includeDescendants: boolean
 ): SelectionBounds | null => {
-  const idsForBounds = includeDescendants ? collectDescendantIds(elements, ids) : ids;
-  let min: [number, number, number] = [Infinity, Infinity, Infinity];
-  let max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const bounds = new THREE.Box3();
+  const vertex = new THREE.Vector3();
+  const includeGeometry = (geometry: THREE.BufferGeometry, matrix: THREE.Matrix4) => {
+    const positions = geometry.getAttribute('position');
+    for (let i = 0; positions && i < positions.count; i++) {
+      bounds.expandByPoint(vertex.fromBufferAttribute(positions, i).applyMatrix4(matrix));
+    }
+  };
 
-  idsForBounds.forEach((id) => {
+  const elementIds = includeDescendants ? collectDescendantIds(elements, ids) : ids;
+  elementIds.forEach((id) => {
     const element = elements[id];
     if (!element || element.type === 'group' || element.type === 'subtraction') return;
-    const { position, scale } = getWorldTransform(elements, element);
-    const [halfX, halfY, halfZ] = getElementHalfSize(element);
-    const scaledHalf: [number, number, number] = [
-      halfX * scale[0],
-      halfY * scale[1],
-      halfZ * scale[2],
-    ];
-    min = [
-      Math.min(min[0], position[0] - scaledHalf[0]),
-      Math.min(min[1], position[1] - scaledHalf[1]),
-      Math.min(min[2], position[2] - scaledHalf[2]),
-    ];
-    max = [
-      Math.max(max[0], position[0] + scaledHalf[0]),
-      Math.max(max[1], position[1] + scaledHalf[1]),
-      Math.max(max[2], position[2] + scaledHalf[2]),
-    ];
+    const matrix = worldMatrix(elements, element);
+    if (element.type === 'mesh' && element.objData) {
+      const object = new OBJLoader().parse(element.objData);
+      try {
+        object.updateMatrixWorld(true);
+        object.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (mesh.geometry) includeGeometry(mesh.geometry, matrix.clone().multiply(mesh.matrixWorld));
+        });
+      } finally {
+        disposeObj(object);
+      }
+      return;
+    }
+    const geometry = createPrimitiveGeometry(element);
+    if (!geometry) return;
+    includeGeometry(geometry, matrix);
+    geometry.dispose();
   });
 
-  if (!Number.isFinite(min[0])) {
-    return null;
-  }
-
-  const center: [number, number, number] = [
-    (min[0] + max[0]) / 2,
-    (min[1] + max[1]) / 2,
-    (min[2] + max[2]) / 2,
-  ];
-
-  return { min, max, center };
+  if (bounds.isEmpty()) return null;
+  return { min: bounds.min.toArray(), max: bounds.max.toArray(), center: bounds.getCenter(vertex).toArray() };
 };
 
 const cloneElement = (element: SceneElement): SceneElement => ({
@@ -325,6 +306,20 @@ const cloneElement = (element: SceneElement): SceneElement => ({
   scale: [...element.scale] as [number, number, number],
   children: element.children ? [...element.children] : undefined,
 });
+
+const cloneSelection = (elements: Record<string, SceneElement>, selection: string[]) => {
+  const ids = new Set(collectDescendantIds(elements, selection));
+  return sortElementsByOrder(elements)
+    .filter(({ id }) => ids.has(id))
+    .map((element) => {
+      const clone = cloneElement(element);
+      if (clone.type === 'subtraction') {
+        clone.children = getSubtractionOperands(elements, element).map(({ id }) => id);
+      }
+      if (!clone.parentId || ids.has(clone.parentId)) return clone;
+      return { ...clone, ...getWorldTransform(elements, element), parentId: undefined };
+    });
+};
 
 const buildClonedElements = (
   sourceElements: SceneElement[],
@@ -350,7 +345,10 @@ const buildClonedElements = (
       id: newId,
       order: currentOrder++,
       parentId: newParentId,
-      children: element.children?.map((childId) => idMap.get(childId) ?? childId),
+      children: element.children?.flatMap((childId) => {
+        const clonedId = idMap.get(childId);
+        return clonedId ? [clonedId] : [];
+      }),
       position: clonedPosition,
     };
   });
@@ -400,21 +398,10 @@ const applyWorldDeltaToElement = (
     };
   }
 
-  const parentWorld = getWorldTransform(elements, parent);
-  const parentRotation = new THREE.Euler(
-    parentWorld.rotation[0],
-    parentWorld.rotation[1],
-    parentWorld.rotation[2]
-  );
-  const parentQuaternion = new THREE.Quaternion().setFromEuler(parentRotation);
-  const parentScale = new THREE.Vector3(...parentWorld.scale);
-  const safeScale = new THREE.Vector3(
-    parentScale.x === 0 ? 1 : parentScale.x,
-    parentScale.y === 0 ? 1 : parentScale.y,
-    parentScale.z === 0 ? 1 : parentScale.z
-  );
-  const deltaLocal = delta.clone().applyQuaternion(parentQuaternion.clone().invert());
-  deltaLocal.set(deltaLocal.x / safeScale.x, deltaLocal.y / safeScale.y, deltaLocal.z / safeScale.z);
+  const parentMatrix = worldMatrix(elements, parent);
+  if (parentMatrix.determinant() === 0) return element;
+  const inverse = parentMatrix.invert();
+  const deltaLocal = delta.clone().applyMatrix4(inverse).sub(new THREE.Vector3().applyMatrix4(inverse));
 
   return {
     ...element,
@@ -510,6 +497,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((state) => {
       const idsToRemove = collectDescendantIds(state.elements, ids);
       const newElements = { ...state.elements };
+      detachChildren(newElements, idsToRemove);
       idsToRemove.forEach((id) => delete newElements[id]);
       return {
         history: pushHistory(state),
@@ -543,7 +531,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   alignSelection: (axis, anchor) => {
     const state = get();
     if (state.selection.length < 2) return;
-    const bounds = getSelectionBounds(state.elements, state.selection, true);
+    const selected = new Set(state.selection);
+    const roots = state.selection.filter((id) => {
+      let parentId = state.elements[id]?.parentId;
+      while (parentId) {
+        if (selected.has(parentId)) return false;
+        parentId = state.elements[parentId]?.parentId;
+      }
+      return true;
+    });
+    if (roots.length < 2) return;
+    const bounds = getSelectionBounds(state.elements, roots, true);
     if (!bounds) return;
     const axisIndex = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
     const target = anchor === 'min'
@@ -554,7 +552,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
     set((state) => {
       const updatedElements = { ...state.elements };
-      state.selection.forEach((id) => {
+      roots.forEach((id) => {
         const element = updatedElements[id];
         if (!element) return;
         const elementBounds = getSelectionBounds(state.elements, [id], true);
@@ -602,6 +600,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((state) => {
       const updatedElements = { ...state.elements };
       
+      detachChildren(updatedElements, selectedIds);
       // Update children to point to parent
       selectedIds.forEach(id => {
         const element = updatedElements[id];
@@ -641,8 +640,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
       selectedIds.forEach(groupId => {
         const group = updatedElements[groupId];
-        if (group && group.type === 'group' && group.children) {
-          group.children.forEach(childId => {
+        if (group?.type === 'group') {
+          Object.values(updatedElements).filter((child) => child.parentId === groupId).forEach(({ id: childId }) => {
             const child = updatedElements[childId];
             if (child) {
               const { position, rotation, scale } = getWorldTransform(state.elements, child);
@@ -656,6 +655,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
               newSelection.push(childId);
             }
           });
+          detachChildren(updatedElements, [groupId]);
           delete updatedElements[groupId];
         } else {
           // keep non-groups selected
@@ -691,8 +691,16 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (existingSubtractionId && isSubtractionPrimitive(cutterElement)) {
       const subtractionElement = state.elements[existingSubtractionId];
       if (!subtractionElement) return;
-      const subtractionWorld = getWorldTransform(state.elements, subtractionElement);
-      const cutterWorld = getWorldTransform(state.elements, cutterElement);
+      if (cutterElement.parentId === existingSubtractionId) return;
+      const subtractionMatrix = worldMatrix(state.elements, subtractionElement);
+      if (subtractionMatrix.determinant() === 0) return;
+      const cutterLocal = subtractionMatrix.invert().multiply(worldMatrix(state.elements, cutterElement));
+      if (cutterLocal.determinant() === 0) return;
+      const position = new THREE.Vector3();
+      const rotation = new THREE.Quaternion();
+      const scale = new THREE.Vector3();
+      cutterLocal.decompose(position, rotation, scale);
+      const euler = new THREE.Euler().setFromQuaternion(rotation.normalize());
 
       set((state) => {
         const updatedElements = { ...state.elements };
@@ -700,21 +708,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         const currentCutter = updatedElements[cutterId];
         if (!currentSubtraction || !currentCutter) return state;
 
+        detachChildren(updatedElements, [cutterId]);
         updatedElements[existingSubtractionId] = {
           ...currentSubtraction,
-          children: [...(currentSubtraction.children ?? []), cutterId],
+          children: [...getSubtractionOperands(state.elements, currentSubtraction).map(({ id }) => id), cutterId],
         };
 
         updatedElements[cutterId] = {
           ...currentCutter,
           parentId: existingSubtractionId,
-          position: [
-            cutterWorld.position[0] - subtractionWorld.position[0],
-            cutterWorld.position[1] - subtractionWorld.position[1],
-            cutterWorld.position[2] - subtractionWorld.position[2],
-          ],
-          rotation: cutterWorld.rotation,
-          scale: cutterWorld.scale,
+          position: position.toArray(),
+          rotation: [euler.x, euler.y, euler.z],
+          scale: scale.toArray(),
         };
 
         return {
@@ -753,6 +758,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((state) => {
        const updatedElements = { ...state.elements };
        
+       detachChildren(updatedElements, [idA, idB]);
        // Parent the operands to the CSG object
        [idA, idB].forEach(id => {
          const element = updatedElements[id];
@@ -795,7 +801,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
       const updatedElements = { ...state.elements };
       updatedOrder.forEach((element, index) => {
-        updatedElements[element.id] = { ...updatedElements[element.id], order: index };
+        const children = element.type === 'subtraction'
+          ? getSubtractionOperands(state.elements, element).map(({ id }) => id)
+          : element.children;
+        updatedElements[element.id] = { ...element, order: index, children };
       });
 
       return {
@@ -809,13 +818,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   copySelection: () => {
     const state = get();
     if (state.selection.length === 0) return;
-    const idsToCopy = collectDescendantIds(state.elements, state.selection);
-    const elementsToCopy = sortElementsByOrder(state.elements).filter((element) =>
-      idsToCopy.includes(element.id)
-    );
+    const elementsToCopy = cloneSelection(state.elements, state.selection);
     set({
       clipboard: {
-        elements: elementsToCopy.map(cloneElement),
+        elements: elementsToCopy,
         selection: [...state.selection],
       },
     });
@@ -849,10 +855,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   duplicateSelection: () => {
     const state = get();
     if (state.selection.length === 0) return;
-    const idsToCopy = collectDescendantIds(state.elements, state.selection);
-    const elementsToCopy = sortElementsByOrder(state.elements).filter((element) =>
-      idsToCopy.includes(element.id)
-    );
+    const elementsToCopy = cloneSelection(state.elements, state.selection);
     const orderStart = getNextOrder(state.elements);
     const { clonedElements, newSelection } = buildClonedElements(
       elementsToCopy,
@@ -873,6 +876,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selection: newSelection,
     });
   },
+
+  importScene: (elements) => set((state) => ({
+    elements,
+    history: pushHistory(state),
+    redoHistory: [],
+  })),
 
   loadScene: (elements) =>
     set({

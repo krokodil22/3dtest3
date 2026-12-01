@@ -1,11 +1,13 @@
 import React, { useRef } from 'react';
 import { TransformControls } from '@react-three/drei';
 import { Geometry, Base, Subtraction } from '@react-three/csg';
-import { getSelectionBounds, useEditorStore, type SceneElement } from '@/lib/store';
+import { getSubtractionOperands, getSelectionBounds, useEditorStore, type SceneElement } from '@/lib/store';
 import { extend } from '@react-three/fiber';
 import * as THREE from 'three';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+
+import { createExtrudedShape, createPrimitiveGeometry } from '@/lib/scene-geometry';
 
 extend({ RoundedBoxGeometry });
 
@@ -20,40 +22,6 @@ const Material = ({ color, isSelected, opacity = 1 }: { color: string, isSelecte
     depthWrite={opacity >= 1}
   />
 );
-
-const createHeartShape = () => {
-  const shape = new THREE.Shape();
-  const x = 0;
-  const y = 0;
-  shape.moveTo(x + 0.5, y + 0.5);
-  shape.bezierCurveTo(x + 0.5, y + 0.5, x + 0.4, y, x, y);
-  shape.bezierCurveTo(x - 0.6, y, x - 0.6, y + 0.7, x - 0.6, y + 0.7);
-  shape.bezierCurveTo(x - 0.6, y + 1.1, x - 0.3, y + 1.4, x + 0.5, y + 1.8);
-  shape.bezierCurveTo(x + 1.2, y + 1.4, x + 1.6, y + 1.1, x + 1.6, y + 0.7);
-  shape.bezierCurveTo(x + 1.6, y + 0.7, x + 1.6, y, x + 1.0, y);
-  shape.bezierCurveTo(x + 0.7, y, x + 0.5, y + 0.5, x + 0.5, y + 0.5);
-  return shape;
-};
-
-const createStarShape = (points = 5, outerRadius = 1, innerRadius = 0.5) => {
-  const shape = new THREE.Shape();
-  const step = Math.PI / points;
-
-  for (let i = 0; i < points * 2; i += 1) {
-    const radius = i % 2 === 0 ? outerRadius : innerRadius;
-    const angle = i * step - Math.PI / 2;
-    const x = Math.cos(angle) * radius;
-    const y = Math.sin(angle) * radius;
-    if (i === 0) {
-      shape.moveTo(x, y);
-    } else {
-      shape.lineTo(x, y);
-    }
-  }
-
-  shape.closePath();
-  return shape;
-};
 
 const ElementRenderer = ({ id }: { id: string }) => {
   const element = useEditorStore(state => state.elements[id]);
@@ -141,29 +109,8 @@ const RecursiveElement = ({
     return clone;
   }, [meshObject, element, effectiveOpacity]);
 
-  const extrudeSettings = React.useMemo(
-    () => ({
-      depth: 0.4,
-      bevelEnabled: true,
-      bevelThickness: 0.08,
-      bevelSize: 0.06,
-      bevelSegments: 2,
-      steps: 1,
-    }),
-    []
-  );
-  const heartGeometry = React.useMemo(() => {
-    const geometry = new THREE.ExtrudeGeometry(createHeartShape(), extrudeSettings);
-    geometry.center();
-    geometry.scale(0.8, 0.8, 1);
-    return geometry;
-  }, [extrudeSettings]);
-  const starGeometry = React.useMemo(() => {
-    const geometry = new THREE.ExtrudeGeometry(createStarShape(), extrudeSettings);
-    geometry.center();
-    geometry.scale(0.9, 0.9, 1);
-    return geometry;
-  }, [extrudeSettings]);
+  const heartGeometry = React.useMemo(() => createExtrudedShape('heart'), []);
+  const starGeometry = React.useMemo(() => createExtrudedShape('star'), []);
 
   const buildBoundingObject = React.useCallback((el: SceneElement): THREE.Object3D | null => {
     switch (el.type) {
@@ -183,10 +130,7 @@ const RecursiveElement = ({
         return group;
       }
       case 'subtraction': {
-        const children = Object.values(allElements)
-          .filter(child => child.parentId === el.id)
-          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-        const baseEl = children[0];
+        const [baseEl] = getSubtractionOperands(allElements, el);
         if (!baseEl) return null;
         const baseObj = buildBoundingObject(baseEl);
         if (!baseObj) return null;
@@ -357,10 +301,12 @@ const RecursiveElement = ({
   };
 
   // Find children
-  const childIds = Object.values(allElements)
-    .filter(el => el.parentId === id)
-    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-    .map(el => el.id);
+  const childIds = element.type === 'subtraction'
+    ? getSubtractionOperands(allElements, element).map(({ id }) => id)
+    : Object.values(allElements)
+      .filter(el => el.parentId === id)
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+      .map(el => el.id);
 
   const renderGeometry = (el: SceneElement) => {
     switch (el.type) {
@@ -388,33 +334,6 @@ const RecursiveElement = ({
       default: return null;
     }
   };
-
-  const buildGeometry = React.useCallback((el: SceneElement): THREE.BufferGeometry | null => {
-    switch (el.type) {
-      case 'box': {
-        const radius = Math.max(0, Math.min(el.cornerRadius ?? 0, 0.5));
-        return radius > 0 ? new RoundedBoxGeometry(1, 1, 1, 2, radius) : new THREE.BoxGeometry(1, 1, 1);
-      }
-      case 'sphere':
-        return new THREE.SphereGeometry(1, 32, 16);
-      case 'cylinder':
-        return new THREE.CylinderGeometry(1, 1, 1, 32);
-      case 'torus': {
-        const tube = Math.max(0.05, Math.min(el.torusThickness ?? 0.3, 0.95));
-        return new THREE.TorusGeometry(1, tube, 16, 32);
-      }
-      case 'cone':
-        return new THREE.ConeGeometry(1, 1.4, 32);
-      case 'pyramid':
-        return new THREE.ConeGeometry(1, 1.4, 4);
-      case 'heart':
-        return heartGeometry.clone();
-      case 'star':
-        return starGeometry.clone();
-      default:
-        return null;
-    }
-  }, [heartGeometry, starGeometry]);
 
   const buildGhostObject = React.useCallback((el: SceneElement): THREE.Object3D | null => {
     switch (el.type) {
@@ -456,10 +375,7 @@ const RecursiveElement = ({
         return obj;
       }
       case 'subtraction': {
-        const children = Object.values(allElements)
-          .filter(child => child.parentId === el.id)
-          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-        const baseEl = children[0];
+        const [baseEl] = getSubtractionOperands(allElements, el);
         if (!baseEl) return null;
         const baseObj = buildGhostObject(baseEl);
         if (!baseObj) return null;
@@ -478,7 +394,7 @@ const RecursiveElement = ({
       case 'pyramid':
       case 'heart':
       case 'star': {
-        const geometry = buildGeometry(el);
+        const geometry = createPrimitiveGeometry(el);
         if (!geometry) return null;
         return new THREE.Mesh(
           geometry,
@@ -495,7 +411,7 @@ const RecursiveElement = ({
       default:
         return null;
     }
-  }, [allElements, buildGeometry, ghostOpacity]);
+  }, [allElements, ghostOpacity]);
 
   const GhostPreview = () => (
     <group ref={ghostRef} position={element.position} rotation={element.rotation} scale={element.scale}>

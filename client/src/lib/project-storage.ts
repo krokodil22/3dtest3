@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
-import type { SceneElement } from '@/lib/store';
+import { ELEMENT_LABELS, type SceneElement } from '@/lib/store';
+import { validateObj } from '@/lib/scene-geometry';
 
 export type StoredProject = {
   id: string;
@@ -20,7 +21,7 @@ export type ProjectExport = {
 const STORAGE_KEY = 'three-projects-cache-v1';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null;
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const normalizeProject = (value: unknown): StoredProject | null => {
   if (!isRecord(value)) return null;
@@ -41,13 +42,13 @@ const readProjects = (): StoredProject[] => {
   if (typeof window === 'undefined') return [];
   const raw = window.localStorage.getItem(STORAGE_KEY);
   if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map(normalizeProject).filter((project): project is StoredProject => !!project);
-  } catch {
-    return [];
-  }
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error('Повреждён список сохранённых проектов.');
+  return parsed.map((entry) => {
+    const project = normalizeProject(entry);
+    if (!project) throw new Error('Повреждены данные сохранённого проекта.');
+    return project;
+  });
 };
 
 const writeProjects = (projects: StoredProject[]) => {
@@ -56,7 +57,7 @@ const writeProjects = (projects: StoredProject[]) => {
 };
 
 export const getStoredProjects = () =>
-  readProjects().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  readProjects().reverse().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
 export const createStoredProject = (
   name: string,
@@ -131,6 +132,47 @@ export const buildProjectExport = (project: {
   updatedAt: project.updatedAt,
 });
 
+const isVector = (value: unknown) =>
+  Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+
+export function validateProjectElements(value: unknown): asserts value is Record<string, SceneElement> {
+  if (!isRecord(value)) throw new Error('Некорректный список объектов.');
+  const parents = new Map<string, string | undefined>();
+
+  for (const [id, element] of Object.entries(value)) {
+    if (!isRecord(element) || !id || element.id !== id || typeof element.name !== 'string'
+      || typeof element.type !== 'string' || !Object.prototype.hasOwnProperty.call(ELEMENT_LABELS, element.type)
+      || !isVector(element.position) || !isVector(element.rotation) || !isVector(element.scale)
+      || typeof element.color !== 'string'
+      || [element.order, element.cornerRadius, element.torusThickness].some(
+        (number) => number !== undefined && !Number.isFinite(number)
+      )
+      || (element.parentId !== undefined && typeof element.parentId !== 'string')
+      || (element.children !== undefined && (!Array.isArray(element.children)
+        || element.children.some((child) => typeof child !== 'string')))) {
+      throw new Error(`Некорректные данные объекта «${id}».`);
+    }
+    if (element.type === 'mesh') {
+      if (typeof element.objData !== 'string') throw new Error(`Для объекта «${id}» отсутствуют данные OBJ.`);
+      validateObj(element.objData);
+    }
+    parents.set(id, element.parentId);
+  }
+
+  const visited = new Set<string>();
+  for (const id of parents.keys()) {
+    const path = new Set<string>();
+    let current: string | undefined = id;
+    while (current !== undefined && !visited.has(current)) {
+      if (!parents.has(current)) throw new Error('В проекте отсутствует родительский объект.');
+      if (path.has(current)) throw new Error('В проекте обнаружена циклическая иерархия.');
+      path.add(current);
+      current = parents.get(current);
+    }
+    path.forEach((child) => visited.add(child));
+  }
+}
+
 export const parseProjectExport = (payload: string): ProjectExport => {
   const parsed = JSON.parse(payload);
   if (!isRecord(parsed)) {
@@ -143,10 +185,11 @@ export const parseProjectExport = (payload: string): ProjectExport => {
     throw new Error('В файле не хватает данных проекта');
   }
 
+  validateProjectElements(parsed.elements);
   return {
     version: 1,
     name: parsed.name,
-    elements: parsed.elements as Record<string, SceneElement>,
+    elements: parsed.elements,
     createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : undefined,
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
   };
